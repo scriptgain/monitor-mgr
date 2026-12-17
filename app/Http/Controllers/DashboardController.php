@@ -28,23 +28,34 @@ class DashboardController extends Controller
 
         $recentIncidents = Incident::visibleTo($user)->with(['monitor', 'host', 'trigger'])->latest('started_at')->limit(8)->get();
 
-        // 14-day check activity for the dashboard chart. Pulled in one query and
-        // bucketed per day in PHP so it stays portable across SQLite/MySQL.
+        // 14-day check activity for the dashboard chart. Bucketed in SQL, not in
+        // PHP: this previously hydrated every check in the window into Eloquent
+        // models and then walked that collection twice per day, which peaked at
+        // 344 MB against a 256 MB pool once a demo tenant reached 210k checks in
+        // 14 days, and 500'd the dashboard outright. DATE() and a conditional
+        // SUM are both available on SQLite and MySQL, so the portability the old
+        // comment was protecting still holds. app.timezone is UTC and timestamps
+        // are stored in it, so DATE() and startOfDay() agree on day boundaries.
         $since = now()->subDays(13)->startOfDay();
-        $recentChecks = Check::visibleTo($user)
+        $buckets = Check::visibleTo($user)
             ->where('checked_at', '>=', $since)
-            ->get(['checked_at', 'status']);
+            ->groupBy('day')
+            ->selectRaw('DATE(checked_at) as day')
+            ->selectRaw('COUNT(*) as total')
+            ->selectRaw("SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) as up_total")
+            ->selectRaw("SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END) as down_total")
+            ->get()
+            ->keyBy('day');
 
-        $activity = collect(range(0, 13))->map(function ($i) use ($recentChecks) {
+        $activity = collect(range(0, 13))->map(function ($i) use ($buckets) {
             $day = now()->subDays(13 - $i)->startOfDay();
-            $next = $day->copy()->addDay();
-            $onDay = $recentChecks->filter(fn ($c) => $c->checked_at >= $day && $c->checked_at < $next);
+            $row = $buckets->get($day->format('Y-m-d'));
 
             return [
                 'label' => $day->format('M j'),
-                'total' => $onDay->count(),
-                'up' => $onDay->where('status', 'up')->count(),
-                'down' => $onDay->where('status', 'down')->count(),
+                'total' => (int) ($row->total ?? 0),
+                'up' => (int) ($row->up_total ?? 0),
+                'down' => (int) ($row->down_total ?? 0),
             ];
         })->all();
 
